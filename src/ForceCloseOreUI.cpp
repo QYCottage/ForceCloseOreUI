@@ -358,11 +358,16 @@ static constexpr OreUiPattern OREUI_PATTERN[] = {
 #include <vector>
 #include <windows.h>
 
-#define OREUI_PATTERN                                                                                                    \
-     std::initializer_list<const char *>({                                                                               \
-    "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ? ? ? ? 48 8D AC 24 ? ? ? ? 48 C7 85 ? ? ? ? ? ? ? ? 44 88 8D ? ? ? ? 44 88 85 ? ? ? ? 48 89 D7", \
-    "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ? ? ? ? 48 8D AC 24 ? ? ? ? 48 C7 85 ? ? ? ? ? ? ? ? 44 88 8D ? ? ? ? 45 89 C6", \
-  })                                                                                                 \
+struct OreUiPattern {
+    const char *signature;
+    unsigned argumentCount;
+};
+
+static constexpr OreUiPattern OREUI_PATTERN[] = {
+    {"55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ? ? ? ? 48 8D AC 24 ? ? ? ? 48 C7 85 ? ? ? ? ? ? ? ? 44 88 8D ? ? ? ? 45 89 C4", 5},
+    {"55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ? ? ? ? 48 8D AC 24 ? ? ? ? 48 C7 85 ? ? ? ? ? ? ? ? 44 88 8D ? ? ? ? 44 88 85 ? ? ? ? 48 89 D7", 6},
+    {"55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ? ? ? ? 48 8D AC 24 ? ? ? ? 48 C7 85 ? ? ? ? ? ? ? ? 44 88 8D ? ? ? ? 45 89 C6", 5},
+};
 
 #endif
 
@@ -839,12 +844,48 @@ std::string getUWPModsDir() {
 
     inline OreUiHookRegistration oreUiHookRegistration;
 #elif _WIN32
-    SKY_AUTO_STATIC_HOOK(Hook2, memory::HookPriority::Normal, OREUI_PATTERN, void,
-                         OreUi &a1, void *a2, void *a3, void *a4, void *a5,
-                         void *a6) {
-        origin(a1, a2, a3, a4, a5, a6);
+    using OreUiOriginal5 = void (*)(OreUi &, void *, uint8_t, uint8_t, void *);
+    using OreUiOriginal6 = void (*)(OreUi &, void *, void *, void *, void *, void *);
+
+    static memory::FuncPtr oreUiOriginal = nullptr;
+
+    void oreUiDetour5(OreUi &a1, void *a2, uint8_t a3, uint8_t a4, void *a5) {
+        reinterpret_cast<OreUiOriginal5>(oreUiOriginal)(a1, a2, a3, a4, a5);
         applyConfigSafely(a1);
     }
+
+    void oreUiDetour6(OreUi &a1, void *a2, void *a3, void *a4, void *a5, void *a6) {
+        reinterpret_cast<OreUiOriginal6>(oreUiOriginal)(a1, a2, a3, a4, a5, a6);
+        applyConfigSafely(a1);
+    }
+
+    struct OreUiHookRegistration {
+        memory::FuncPtr target = nullptr;
+        memory::FuncPtr detour = nullptr;
+        bool registered = false;
+
+        OreUiHookRegistration() {
+            for (const auto &pattern : OREUI_PATTERN) {
+                target = memory::resolveIdentifier(pattern.signature);
+                if (!target)
+                    continue;
+
+                detour = pattern.argumentCount == 5
+                    ? memory::toFuncPtr(&oreUiDetour5)
+                    : memory::toFuncPtr(&oreUiDetour6);
+                registered = memory::hook(target, detour, &oreUiOriginal,
+                                          memory::HookPriority::Normal) == 0;
+                break;
+            }
+        }
+
+        ~OreUiHookRegistration() {
+            if (registered)
+                memory::unhook(target, detour);
+        }
+    };
+
+    inline OreUiHookRegistration oreUiHookRegistration;
 #endif
 
 }
