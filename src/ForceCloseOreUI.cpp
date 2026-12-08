@@ -1,6 +1,10 @@
 #include "api/memory/Hook.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -34,9 +38,9 @@ extern "C" int __wrap_getpagesize() { return sysconf(_SC_PAGESIZE); }
 #if __arm__ || __aarch64__
 #include "jni.h"
 #include <android/log.h>
+#include <dlfcn.h>
 
-JNIEnv *env = nullptr;
-JavaVM *javaVm = nullptr;
+static std::atomic<JavaVM *> javaVm{nullptr};
 
 #define LOGI(...)                                                              \
   __android_log_print(ANDROID_LOG_INFO, "LeviLogger", __VA_ARGS__)
@@ -67,23 +71,88 @@ std::string getJStringUtf(JNIEnv *env, jstring value) {
   return result;
 }
 
-JNIEnv *getCurrentJNIEnv() {
-  if (javaVm) {
-    JNIEnv *current_env = nullptr;
-    jint status = javaVm->GetEnv(reinterpret_cast<void **>(&current_env),
-                                 JNI_VERSION_1_4);
-    if (status == JNI_OK)
-      return current_env;
+JavaVM *getMinecraftJavaVm() {
+#if __aarch64__
+  const auto address = reinterpret_cast<uintptr_t>(memory::resolveIdentifier(
+      "? ? ? ? 00 ? ? F9 C0 03 5F D6 ? ? ? ? 00 ? ? F9 C0 03 5F D6 "
+      "E1 03 00 AA ? ? ? ? ? ? ? 91 ? ? ? ? ? ? ? ? 29 ? ? 39"));
+  if (address == 0 || (address & 3) != 0)
+    return nullptr;
 
-    if (status == JNI_EDETACHED &&
-        javaVm->AttachCurrentThread(&current_env, nullptr) == JNI_OK)
-      return current_env;
-  }
+  uint32_t adrp = 0;
+  uint32_t store = 0;
+  std::memcpy(&adrp, reinterpret_cast<const void *>(address), sizeof(adrp));
+  std::memcpy(&store, reinterpret_cast<const void *>(address + 4), sizeof(store));
+  if ((adrp & 0x9F00001F) != 0x90000008 ||
+      (store & 0xFFC003FF) != 0xF9000100)
+    return nullptr;
 
-  return env;
+  int64_t pages = ((adrp >> 5) & 0x7FFFF) * 4 + ((adrp >> 29) & 3);
+  if (pages & (1LL << 20))
+    pages -= 1LL << 21;
+
+  const auto slot = (address & ~uintptr_t{0xFFF}) + pages * 4096 +
+                    ((store >> 10) & 0xFFF) * 8;
+  JavaVM *vm = nullptr;
+  std::memcpy(&vm, reinterpret_cast<const void *>(slot), sizeof(vm));
+  return vm;
+#else
+  return nullptr;
+#endif
 }
 
-} // namespace
+JavaVM *getJavaVm() {
+  if (auto *vm = javaVm.load(std::memory_order_acquire))
+    return vm;
+
+  JavaVM *vm = getMinecraftJavaVm();
+  if (!vm) {
+    using GetCreatedJavaVMs = jint (*)(JavaVM **, jsize, jsize *);
+    auto getCreatedJavaVMs = reinterpret_cast<GetCreatedJavaVMs>(
+        dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
+    if (getCreatedJavaVMs) {
+      jsize count = 0;
+      if (getCreatedJavaVMs(&vm, 1, &count) != JNI_OK || count == 0)
+        vm = nullptr;
+    }
+  }
+  if (vm)
+    javaVm.store(vm, std::memory_order_release);
+  return vm;
+}
+
+class ScopedJNIEnv {
+public:
+  ScopedJNIEnv() : vm(getJavaVm()) {
+    if (!vm)
+      return;
+    const jint status = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_4);
+    if (status == JNI_EDETACHED) {
+      attached = vm->AttachCurrentThread(&env, nullptr) == JNI_OK;
+      if (!attached)
+        env = nullptr;
+    } else if (status != JNI_OK) {
+      env = nullptr;
+    }
+  }
+
+  ~ScopedJNIEnv() {
+    if (attached)
+      vm->DetachCurrentThread();
+  }
+
+  ScopedJNIEnv(const ScopedJNIEnv &) = delete;
+  ScopedJNIEnv &operator=(const ScopedJNIEnv &) = delete;
+
+  JNIEnv *get() const { return env; }
+
+private:
+  JavaVM *vm = nullptr;
+  JNIEnv *env = nullptr;
+  bool attached = false;
+};
+
+}
 
 jobject getGlobalContext(JNIEnv *env) {
   if (!env)
@@ -229,17 +298,23 @@ std::string GetModsFilesPath(JNIEnv *env) {
       .string();
 }
 
-SKY_AUTO_STATIC_HOOK(
-    Hook1, memory::HookPriority::Normal,
+#if __aarch64__
+SKY_STATIC_HOOK(
+    LegacyJavaVmHook, memory::HookPriority::Normal,
     std::initializer_list<const char *>(
         {"? ? ? D1 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? "
          "91 ? ? ? D5 ? ? ? F9 ? ? ? F8 ? ? ? 39 ? ? ? 34 ? ? ? 12"}),
     int, void *_this, JavaVM *vm) {
 
-  javaVm = vm;
   if (vm)
-    vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_4);
+    javaVm.store(vm, std::memory_order_release);
   return origin(_this, vm);
+}
+#endif
+
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
+  javaVm.store(vm, std::memory_order_release);
+  return JNI_VERSION_1_4;
 }
 
 #endif
@@ -257,19 +332,25 @@ public:
     std::unordered_map<std::string, OreUIConfig> mConfigs;
 };
 
-// clang-format off
-#if __arm__
-#define OREUI_PATTERN
-   {""}
+#if __aarch64__
+static_assert(sizeof(std::function<bool()>) == 0x30);
+static_assert(offsetof(OreUIConfig, mUnknown3) == 0x10);
+static_assert(offsetof(OreUIConfig, mUnknown4) == 0x40);
+static_assert(sizeof(OreUIConfig) == 0x70);
 
-#elif __aarch64__
-#define OREUI_PATTERN                                                                     \
-     std::initializer_list<const char *>({                                                \
-      "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? D5 F5 03 03 2A F6 03 02 2A ? ? ? F9 F4 03 01 AA", \
-      "? ? ? D1 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? D5 FA 03 03 2A F7 03 02 2A ? ? ? F9 F4 03 01 AA", \
-      "? ? ? D1 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? D5 F7 03 05 AA FB 03 03 2A", \
-      "? ? ? D1 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? B9 ? ? ? D5 F9 03 03 2A", \
-  })                                                                                                                    \
+struct OreUiPattern {
+    const char *signature;
+    unsigned argumentCount;
+};
+
+static constexpr OreUiPattern OREUI_PATTERN[] = {
+    {"? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? D1 ? ? ? B9 ? ? ? D5 F7 03 04 AA ? ? ? F9 F6 03 02 2A", 5},
+    {"? ? ? D1 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? B9 ? ? ? D5 F9 03 03 2A ? ? ? F9 F4 03 01 AA", 5},
+    {"? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? D5 F5 03 03 2A F6 03 02 2A ? ? ? F9 F4 03 01 AA", 6},
+    {"? ? ? D1 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? D5 FA 03 03 2A F7 03 02 2A ? ? ? F9 F4 03 01 AA", 6},
+    {"? ? ? D1 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? D5 F7 03 05 AA FB 03 03 2A", 6},
+    {"? ? ? D1 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? B9 ? ? ? D5 F9 03 03 2A", 6},
+};
 
 #elif _WIN32
 
@@ -285,7 +366,6 @@ public:
 
 #endif
 
-// clang-format on
 
 namespace {
 
@@ -381,7 +461,8 @@ std::string getUWPModsDir() {
   appendUniquePath(paths, fs::path("mods") / kModDirName);
 #else
 #if __arm__ || __aarch64__
-        JNIEnv *current_env = getCurrentJNIEnv();
+        ScopedJNIEnv scoped_env;
+        JNIEnv *current_env = scoped_env.get();
   if (current_env) {
     std::string mods_path = GetModsFilesPath(current_env);
     if (!mods_path.empty())
@@ -697,18 +778,73 @@ std::string getUWPModsDir() {
         }
     }
 
+    void applyConfigSafely(OreUi &oreUi) {
+        try {
+            applyConfig(oreUi);
+        } catch (const std::exception &e) {
+            logConfigError(std::string("Failed to apply OreUI config: ") + e.what());
+        } catch (...) {
+            logConfigError("Failed to apply OreUI config: unknown error");
+        }
+    }
+
+#if __aarch64__
+    using OreUiOriginal5 = void (*)(OreUi &, void *, bool, bool, void *);
+    using OreUiOriginal6 = void (*)(OreUi &, void *, void *, void *, void *, void *);
+
+    static memory::FuncPtr oreUiOriginal = nullptr;
+
+    void oreUiDetour5(OreUi &a1, void *a2, bool a3, bool a4, void *a5) {
+        reinterpret_cast<OreUiOriginal5>(oreUiOriginal)(a1, a2, a3, a4, a5);
+        applyConfigSafely(a1);
+    }
+
+    void oreUiDetour6(OreUi &a1, void *a2, void *a3, void *a4, void *a5, void *a6) {
+        reinterpret_cast<OreUiOriginal6>(oreUiOriginal)(a1, a2, a3, a4, a5, a6);
+        applyConfigSafely(a1);
+    }
+
+    struct OreUiHookRegistration {
+        memory::FuncPtr target = nullptr;
+        memory::FuncPtr detour = nullptr;
+        bool registered = false;
+        bool legacyJavaVm = false;
+
+        OreUiHookRegistration() {
+            for (const auto &pattern : OREUI_PATTERN) {
+                target = memory::resolveIdentifier(pattern.signature);
+                if (!target)
+                    continue;
+
+                if (pattern.argumentCount == 5) {
+                    detour = memory::toFuncPtr(&oreUiDetour5);
+                } else {
+                    legacyJavaVm = LegacyJavaVmHook::hook() == 0;
+                    detour = memory::toFuncPtr(&oreUiDetour6);
+                }
+
+                registered = memory::hook(target, detour, &oreUiOriginal,
+                                          memory::HookPriority::Normal) == 0;
+                break;
+            }
+        }
+
+        ~OreUiHookRegistration() {
+            if (registered)
+                memory::unhook(target, detour);
+            if (legacyJavaVm)
+                LegacyJavaVmHook::unhook();
+        }
+    };
+
+    inline OreUiHookRegistration oreUiHookRegistration;
+#elif _WIN32
     SKY_AUTO_STATIC_HOOK(Hook2, memory::HookPriority::Normal, OREUI_PATTERN, void,
-    OreUi &a1, void *a2, void *a3, void *a4, void *a5,
-    void *a6) {
-    origin(a1, a2, a3, a4, a5, a6);
+                         OreUi &a1, void *a2, void *a3, void *a4, void *a5,
+                         void *a6) {
+        origin(a1, a2, a3, a4, a5, a6);
+        applyConfigSafely(a1);
+    }
+#endif
 
-    try {
-    applyConfig(a1);
-} catch (const std::exception &e) {
-logConfigError(std::string("Failed to apply OreUI config: ") + e.what());
-} catch (...) {
-logConfigError("Failed to apply OreUI config: unknown error");
 }
-}
-
-} // namespace
